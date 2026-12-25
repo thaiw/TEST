@@ -1281,9 +1281,7 @@ end)
 
 -- Misc Section
 local miscSec = createSection(miscPage, "Controls")
-addToggleRow(miscSec, "Show Floating Icon", false, function(t)
-	setMinimized(t)
-end)
+
 
 local setAntiAfkUI = addToggleRow(miscSec, "Anti-AFK", false, function(t)
 	setAntiAfk(t)
