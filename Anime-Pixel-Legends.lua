@@ -32,7 +32,7 @@ local RUSH_POLL_INTERVAL = 120 -- เช็กบอส Rush โดยเปิ�
 -- Config / Auto Re-execute
 local CONFIG_FILE = "KimmyCrimsonConfig.json"
 local SCRIPT_CACHE_FILE = "KimmyCrimsonScript.lua"
-local SCRIPT_URL = "" -- ใส่ลิงก์ raw ของสคริปต์ถ้ามี เช่น "https://raw.githubusercontent.com/..."
+local SCRIPT_URL = "https://raw.githubusercontent.com/thaiw/TEST/refs/heads/main/Anime-Pixel-Legends.lua" -- ใส่ลิงก์ raw ของสคริปต์ถ้ามี เช่น "https://raw.githubusercontent.com/..."
 
 local function getQueueOnTeleportFn()
 	if typeof(queue_on_teleport) == "function" then return queue_on_teleport end
