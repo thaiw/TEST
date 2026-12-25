@@ -1283,7 +1283,7 @@ end)
 local miscSec = createSection(miscPage, "Controls")
 
 
-local setAntiAfkUI = addToggleRow(miscSec, "Anti-AFK", false, function(t)
+local setAntiAfkUI = addToggleRow(miscSec, "Anti-AFK", true, function(t)
 	setAntiAfk(t)
 	updateStatusDot()
 end)
