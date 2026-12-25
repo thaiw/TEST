@@ -1,0 +1,1347 @@
+local Players = game:GetService("Players")
+local CoreGui = game:GetService("CoreGui")
+local UserInputService = game:GetService("UserInputService")
+local RunService = game:GetService("RunService")
+local Stats = game:GetService("Stats")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local VirtualUser = game:GetService("VirtualUser")
+local VirtualInputManager = game:GetService("VirtualInputManager")
+local HttpService = game:GetService("HttpService")
+
+local LocalPlayer = Players.LocalPlayer
+local RemotesFolder = ReplicatedStorage:WaitForChild("Remotes")
+local RushRemote = RemotesFolder:WaitForChild("Rush")
+local RaidRemote = RemotesFolder:WaitForChild("Raid")
+local RamenRemote = RemotesFolder:WaitForChild("Ramen")
+
+-- ล้าง UI เก่า
+for _, name in ipairs({ "FluxLib", "KimmyFloatingIcon", "KimmyCrimsonUI" }) do
+	local old = CoreGui:FindFirstChild(name)
+	if old then old:Destroy() end
+end
+
+local ACCENT = Color3.fromRGB(255, 28, 66)
+local BG_DARK = Color3.fromRGB(16, 10, 14)
+local PANEL_DARK = Color3.fromRGB(26, 13, 19)
+local CARD_DARK = Color3.fromRGB(36, 15, 24)
+local TEXT_MAIN = Color3.fromRGB(248, 244, 246)
+local TEXT_MUTED = Color3.fromRGB(190, 165, 175)
+local TOGGLE_KEY = Enum.KeyCode.RightControl
+local RUSH_POLL_INTERVAL = 120 -- เช็กบอส Rush โดยเปิด play แล้วปิด close ทุก 2 นาที
+
+-- Config / Auto Re-execute
+local CONFIG_FILE = "KimmyCrimsonConfig.json"
+local SCRIPT_CACHE_FILE = "KimmyCrimsonScript.lua"
+local SCRIPT_URL = "" -- ใส่ลิงก์ raw ของสคริปต์ถ้ามี เช่น "https://raw.githubusercontent.com/..."
+
+local function getQueueOnTeleportFn()
+	if typeof(queue_on_teleport) == "function" then return queue_on_teleport end
+	if syn and typeof(syn.queue_on_teleport) == "function" then return syn.queue_on_teleport end
+	if fluxus and typeof(fluxus.queue_on_teleport) == "function" then return fluxus.queue_on_teleport end
+	return nil
+end
+
+-- Helper เช็กการมองเห็นของ GUI
+local function isGuiVisibleChain(inst)
+	local cur = inst
+	while cur and cur ~= LocalPlayer do
+		if cur:IsA("ScreenGui") then
+			if not cur.Enabled then return false end
+		elseif cur:IsA("GuiObject") then
+			if not cur.Visible then return false end
+		end
+		cur = cur.Parent
+	end
+	return true
+end
+
+-- Helper กด Tab_play และปิด Hub_play
+local function getTabPlayInstance()
+	local pg = LocalPlayer:FindFirstChild("PlayerGui")
+	local rb = pg and pg:FindFirstChild("RollBrawl")
+	local hud = rb and rb:FindFirstChild("HUD")
+	local menu = hud and hud:FindFirstChild("Menu")
+	return menu and menu:FindFirstChild("Tab_play") or nil
+end
+
+local function getHubPlayCloseInstance()
+	local pg = LocalPlayer:FindFirstChild("PlayerGui")
+	local rb = pg and pg:FindFirstChild("RollBrawl")
+	local hud = rb and rb:FindFirstChild("HUD")
+	local hub = hud and hud:FindFirstChild("Hub_play")
+	local panel = hub and hub:FindFirstChild("panel")
+	return panel and panel:FindFirstChild("Close") or nil
+end
+
+local function isHubPlayVisible()
+	local pg = LocalPlayer:FindFirstChild("PlayerGui")
+	local rb = pg and pg:FindFirstChild("RollBrawl")
+	local hud = rb and rb:FindFirstChild("HUD")
+	local hub = hud and hud:FindFirstChild("Hub_play")
+	return hub ~= nil and isGuiVisibleChain(hub)
+end
+
+local function fireButtonSignals(btn)
+	local fired = false
+	if btn:IsA("GuiButton") then
+		pcall(function()
+			if typeof(getconnections) == "function" then
+				for _, conn in ipairs(getconnections(btn.MouseButton1Click)) do
+					conn:Fire()
+					fired = true
+				end
+				for _, conn in ipairs(getconnections(btn.MouseButton1Down)) do
+					conn:Fire()
+					fired = true
+				end
+				for _, conn in ipairs(getconnections(btn.Activated)) do
+					conn:Fire()
+					fired = true
+				end
+			end
+		end)
+		if not fired then
+			pcall(function()
+				if typeof(firesignal) == "function" then
+					firesignal(btn.MouseButton1Click)
+					fired = true
+				end
+			end)
+		end
+		if not fired then
+			pcall(function()
+				btn:Activate()
+				fired = true
+			end)
+		end
+	end
+
+	if btn:IsA("GuiObject") then
+		local pos = btn.AbsolutePosition
+		local size = btn.AbsoluteSize
+		if size.X > 0 and size.Y > 0 then
+			local cx = pos.X + size.X * 0.5
+			local cy = pos.Y + size.Y * 0.5
+			pcall(function()
+				VirtualInputManager:SendMouseButtonEvent(cx, cy, 0, true, game, 0)
+				task.wait(0.05)
+				VirtualInputManager:SendMouseButtonEvent(cx, cy, 0, false, game, 0)
+				fired = true
+			end)
+		end
+	end
+	return fired
+end
+
+local function triggerTargetsAndWait(rootInst, timeout, expectedVisibleState)
+	if not rootInst then
+		return false, "Target not found"
+	end
+	if isHubPlayVisible() == expectedVisibleState then
+		return true, expectedVisibleState and "Hub_play already visible" or "Hub_play already closed"
+	end
+
+	local targets = {}
+	if rootInst:IsA("GuiObject") then
+		table.insert(targets, rootInst)
+	end
+	for _, d in ipairs(rootInst:GetDescendants()) do
+		if d:IsA("GuiButton") then
+			table.insert(targets, d)
+		end
+	end
+
+	local anyFired = false
+	for _, target in ipairs(targets) do
+		if fireButtonSignals(target) then
+			anyFired = true
+		end
+		local deadline = os.clock() + (timeout / math.max(1, #targets))
+		while os.clock() < deadline do
+			if isHubPlayVisible() == expectedVisibleState then
+				return true, (expectedVisibleState and "Opened" or "Closed") .. " Hub_play via " .. target:GetFullName()
+			end
+			task.wait(0.1)
+		end
+	end
+
+	if isHubPlayVisible() == expectedVisibleState then
+		return true, expectedVisibleState and "Opened Hub_play" or "Closed Hub_play"
+	end
+	return false, anyFired and "Fired signals but Hub_play state did not change" or "No clickable target"
+end
+
+local function clickPlayTabAndVerify(timeout)
+	return triggerTargetsAndWait(getTabPlayInstance(), timeout or 1.5, true)
+end
+
+local function closeHubPlayAndVerify(timeout)
+	return triggerTargetsAndWait(getHubPlayCloseInstance(), timeout or 1.5, false)
+end
+
+-- Helper เช็กเวลาบอส Rush จาก TileSub
+local function getRushTileText()
+	local ok, text = pcall(function()
+		local pg = LocalPlayer:FindFirstChild("PlayerGui")
+		local rb = pg and pg:FindFirstChild("RollBrawl")
+		local hud = rb and rb:FindFirstChild("HUD")
+		local hub = hud and hud:FindFirstChild("Hub_play")
+		local panel = hub and hub:FindFirstChild("panel")
+		local modes = panel and panel:FindFirstChild("Modes")
+		local tile = modes and modes:FindFirstChild("Tile_rush")
+		local sub = tile and tile:FindFirstChild("TileSub")
+		if sub and sub:IsA("TextLabel") then
+			return sub.Text
+		end
+		return ""
+	end)
+	return ok and tostring(text or "") or ""
+end
+
+local function getRushResultLabelText()
+	local ok, result = pcall(function()
+		local pg = LocalPlayer:FindFirstChild("PlayerGui")
+		local rb = pg and pg:FindFirstChild("RollBrawl")
+		local hud = rb and rb:FindFirstChild("HUD")
+		local rushResult = hud and hud:FindFirstChild("RushResult")
+		if not rushResult or not isGuiVisibleChain(rushResult) then
+			return ""
+		end
+
+		local panel = rushResult:FindFirstChild("panel")
+		if not panel then
+			return ""
+		end
+
+		local children = panel:GetChildren()
+		local slot10 = children[10]
+		if slot10 then
+			local subChildren = slot10:GetChildren()
+			local slot4 = subChildren[4]
+			local lbl = slot4 and slot4:FindFirstChild("Label")
+			if lbl and (lbl:IsA("TextLabel") or lbl:IsA("TextButton")) and lbl.Text ~= "" then
+				return lbl.Text
+			end
+		end
+
+		for _, desc in ipairs(panel:GetDescendants()) do
+			if desc.Name == "Label" and (desc:IsA("TextLabel") or desc:IsA("TextButton")) then
+				local txt = tostring(desc.Text or "")
+				local low = string.lower(txt)
+				if string.find(low, "infinite", 1, true) or string.find(txt, "อินฟินิตี้", 1, true) then
+					return txt
+				end
+			end
+		end
+
+		return ""
+	end)
+	return ok and tostring(result or "") or ""
+end
+
+local function isRushInfiniteFinished()
+	local raw = getRushResultLabelText()
+	if raw == "" then
+		return false
+	end
+	local low = string.lower(raw)
+	return string.find(low, "infinite", 1, true) ~= nil or string.find(raw, "อินฟินิตี้", 1, true) ~= nil
+end
+
+local function isRushReady()
+	if isRushInfiniteFinished() then
+		return false
+	end
+
+	local raw = string.lower(getRushTileText())
+	if raw == "" then
+		return false
+	end
+	if string.find(raw, "cleared", 1, true) or string.find(raw, "back in", 1, true) then
+		return false
+	end
+	return true
+end
+
+-- State
+local AutoRushEnabled = false
+local isRushRunning = false
+local isInsideRush = false
+local rushSession = 0
+local rushCooldownUntil = 0
+local lastRushTileRefresh = 0
+
+local selectedRaidBoss = "raid_gun"
+local selectedRaidTier = 1
+local difficultyMap = {
+	["Normal"] = 1,
+	["Nightmare"] = 2,
+	["Abyss"] = 3,
+}
+local difficultyReverseMap = {
+	[1] = "Normal",
+	[2] = "Nightmare",
+	[3] = "Abyss",
+}
+
+local AutoRaidBossEnabled = false
+local raidBossSession = 0
+local raidConfigVersion = 0
+local raidWakeEvent = Instance.new("BindableEvent")
+local isInsideRaid = false
+
+local AutoEatEnabled = false
+local autoEatSession = 0
+local selectedFood = "taiyaki"
+local autoEatDelay = 2
+
+local AutoCookEnabled = false
+local autoCookSession = 0
+local selectedCookAmount = 1
+local autoCookDelay = 2
+
+local AntiAfkEnabled = false
+local antiAfkConn = nil
+local antiAfkSession = 0
+
+local AutoSaveEnabled = false
+local AutoReexecEnabled = false
+local reexecQueued = false
+
+local isDestroyed = false
+local isMinimized = false
+local isLoadingConfig = false
+
+-- Save / Load Config
+local function saveConfig(force)
+	if isLoadingConfig then return end
+	if not force and not AutoSaveEnabled then return end
+	if typeof(writefile) ~= "function" then
+		warn("[Config] executor does not support writefile")
+		return
+	end
+	local data = {
+		AutoRushEnabled = AutoRushEnabled,
+		AutoRaidBossEnabled = AutoRaidBossEnabled,
+		selectedRaidBoss = selectedRaidBoss,
+		selectedRaidTier = selectedRaidTier,
+		AutoCookEnabled = AutoCookEnabled,
+		AutoEatEnabled = AutoEatEnabled,
+		selectedFood = selectedFood,
+		selectedCookAmount = selectedCookAmount,
+		AntiAfkEnabled = AntiAfkEnabled,
+		AutoSaveEnabled = AutoSaveEnabled,
+		AutoReexecEnabled = AutoReexecEnabled,
+	}
+	local ok, err = pcall(function()
+		writefile(CONFIG_FILE, HttpService:JSONEncode(data))
+	end)
+	if not ok then
+		warn("[Config] save failed:", err)
+	end
+end
+
+local function loadConfig()
+	if typeof(readfile) ~= "function" or typeof(isfile) ~= "function" then
+		return nil
+	end
+	local ok, res = pcall(function()
+		if not isfile(CONFIG_FILE) then return nil end
+		local raw = readfile(CONFIG_FILE)
+		return HttpService:JSONDecode(raw)
+	end)
+	if ok and type(res) == "table" then
+		return res
+	end
+	return nil
+end
+
+local function queueAutoReexec()
+	if not AutoReexecEnabled or reexecQueued then return end
+	local qfn = getQueueOnTeleportFn()
+	if not qfn then
+		warn("[Auto Re-exec] executor does not support queue_on_teleport")
+		return
+	end
+
+	local payload
+	if SCRIPT_URL ~= "" then
+		payload = string.format('loadstring(game:HttpGet("%s"))()', SCRIPT_URL)
+	elseif typeof(readfile) == "function" and typeof(isfile) == "function" and isfile(SCRIPT_CACHE_FILE) then
+		payload = string.format('if isfile("%s") then loadstring(readfile("%s"))() end', SCRIPT_CACHE_FILE, SCRIPT_CACHE_FILE)
+	else
+		warn("[Auto Re-exec] ใส่ SCRIPT_URL หรือบันทึกสคริปต์ไว้ที่ workspace/" .. SCRIPT_CACHE_FILE .. " ก่อน")
+		return
+	end
+
+	local ok, err = pcall(function()
+		qfn(payload)
+	end)
+	if ok then
+		reexecQueued = true
+	else
+		warn("[Auto Re-exec] queue failed:", err)
+	end
+end
+
+local function refreshRushTileViaPlayClose()
+	if isDestroyed or isInsideRush or isRushRunning then
+		return
+	end
+	local openedPlay, playReason = clickPlayTabAndVerify(1.5)
+	if not openedPlay then
+		warn("[Rush Poll] Tab_play check:", playReason)
+		return
+	end
+	task.wait(0.35)
+	local closedPlay, closeReason = closeHubPlayAndVerify(1.5)
+	if not closedPlay then
+		warn("[Rush Poll] Hub_play Close check:", closeReason)
+	end
+	lastRushTileRefresh = os.clock()
+end
+
+local function doAntiAfkAction()
+	pcall(function()
+		VirtualUser:CaptureController()
+		VirtualUser:ClickButton2(Vector2.new())
+	end)
+
+	pcall(function()
+		local cam = workspace.CurrentCamera
+		if cam then
+			local oldCF = cam.CFrame
+			cam.CFrame = oldCF * CFrame.Angles(0, math.rad(1), 0)
+			task.wait(0.05)
+			cam.CFrame = oldCF
+		end
+	end)
+
+	pcall(function()
+		VirtualInputManager:SendKeyEvent(true, Enum.KeyCode.Space, false, game)
+		task.wait(0.08)
+		VirtualInputManager:SendKeyEvent(false, Enum.KeyCode.Space, false, game)
+	end)
+end
+
+local function setAntiAfk(state)
+	AntiAfkEnabled = state
+	antiAfkSession = antiAfkSession + 1
+	local currentSession = antiAfkSession
+
+	if antiAfkConn then
+		antiAfkConn:Disconnect()
+		antiAfkConn = nil
+	end
+
+	if AntiAfkEnabled and not isDestroyed then
+		antiAfkConn = LocalPlayer.Idled:Connect(function()
+			if not AntiAfkEnabled or isDestroyed then return end
+			doAntiAfkAction()
+		end)
+
+		task.spawn(function()
+			while AntiAfkEnabled and currentSession == antiAfkSession and not isDestroyed do
+				task.wait(60)
+				if AntiAfkEnabled and currentSession == antiAfkSession and not isDestroyed then
+					doAntiAfkAction()
+				end
+			end
+		end)
+	end
+end
+
+local function leaveRush()
+	if not isInsideRush and not isRushRunning then return end
+	local okLeave, resLeave = pcall(function()
+		return RushRemote:InvokeServer("leave")
+	end)
+	if not okLeave then
+		warn("[Rush] leave failed:", resLeave)
+	end
+	isInsideRush = false
+	isRushRunning = false
+	rushCooldownUntil = os.clock() + 1.5
+	lastRushTileRefresh = os.clock()
+end
+
+local function leaveRaid()
+	if not isInsideRaid then return end
+	local okBack, resBack = pcall(function()
+		return RaidRemote:InvokeServer("back")
+	end)
+	if not okBack then
+		warn("[Raid] back failed:", resBack)
+	end
+	isInsideRaid = false
+end
+
+local function stopAllLoops()
+	AutoRushEnabled = false
+	rushSession = rushSession + 1
+
+	AutoRaidBossEnabled = false
+	raidBossSession = raidBossSession + 1
+	raidConfigVersion = raidConfigVersion + 1
+	raidWakeEvent:Fire()
+
+	AutoEatEnabled = false
+	autoEatSession = autoEatSession + 1
+
+	AutoCookEnabled = false
+	autoCookSession = autoCookSession + 1
+
+	setAntiAfk(false)
+
+	leaveRush()
+	leaveRaid()
+end
+
+local function requestRaidRestart()
+	raidConfigVersion = raidConfigVersion + 1
+	if AutoRaidBossEnabled and not isDestroyed then
+		if isInsideRaid then
+			leaveRaid()
+		end
+		raidWakeEvent:Fire()
+	end
+end
+
+local function waitForRushToFinish(checkActiveFn)
+	while isRushRunning and not isDestroyed and checkActiveFn() do
+		task.wait(0.5)
+	end
+end
+
+local function runRaidBossOnce(currentSession, expectedConfigVer)
+	if isDestroyed or currentSession ~= raidBossSession or expectedConfigVer ~= raidConfigVersion then
+		return
+	end
+
+	if isRushRunning then
+		if isInsideRaid then
+			leaveRaid()
+		end
+		waitForRushToFinish(function()
+			return AutoRaidBossEnabled and currentSession == raidBossSession
+		end)
+		task.wait(0.5)
+	end
+
+	if os.clock() < rushCooldownUntil then
+		task.wait(math.max(0, rushCooldownUntil - os.clock()))
+	end
+
+	if not AutoRaidBossEnabled or currentSession ~= raidBossSession or expectedConfigVer ~= raidConfigVersion or isDestroyed or isRushRunning then
+		return
+	end
+
+	local okCreate, resCreate = pcall(function()
+		return RaidRemote:InvokeServer("create", selectedRaidTier, selectedRaidBoss)
+	end)
+	if not okCreate then
+		warn("[Raid Boss] create failed:", resCreate)
+		return
+	end
+
+	if not AutoRaidBossEnabled or currentSession ~= raidBossSession or expectedConfigVer ~= raidConfigVersion or isDestroyed or isRushRunning then
+		return
+	end
+
+	local okStart, resStart = pcall(function()
+		return RaidRemote:InvokeServer("start")
+	end)
+	if not okStart then
+		warn("[Raid Boss] start failed:", resStart)
+	else
+		isInsideRaid = true
+	end
+end
+
+-- โหลด Config เดิมก่อนสร้าง UI
+local savedCfg = loadConfig()
+if savedCfg then
+	if type(savedCfg.selectedRaidBoss) == "string" then selectedRaidBoss = savedCfg.selectedRaidBoss end
+	if type(savedCfg.selectedRaidTier) == "number" then selectedRaidTier = savedCfg.selectedRaidTier end
+	if type(savedCfg.selectedFood) == "string" then selectedFood = savedCfg.selectedFood end
+	if type(savedCfg.selectedCookAmount) == "number" then selectedCookAmount = savedCfg.selectedCookAmount end
+	if type(savedCfg.AutoSaveEnabled) == "boolean" then AutoSaveEnabled = savedCfg.AutoSaveEnabled end
+	if type(savedCfg.AutoReexecEnabled) == "boolean" then AutoReexecEnabled = savedCfg.AutoReexecEnabled end
+end
+
+-- Helper สร้างมุมโค้ง + ขอบเรืองแสง
+local function addCorner(inst, r)
+	local c = Instance.new("UICorner")
+	c.CornerRadius = UDim.new(0, r or 8)
+	c.Parent = inst
+	return c
+end
+
+local function addStroke(inst, color, thickness, transparency)
+	local s = Instance.new("UIStroke")
+	s.Color = color or ACCENT
+	s.Thickness = thickness or 1
+	s.Transparency = transparency or 0.45
+	s.Parent = inst
+	return s
+end
+
+-- ScreenGui หลัก
+local gui = Instance.new("ScreenGui")
+gui.Name = "KimmyCrimsonUI"
+gui.ResetOnSpawn = false
+gui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+gui.DisplayOrder = 99999
+gui.Parent = CoreGui
+
+-- ปุ่มลอยไอคอนเวลาย่อ
+local floatBtn = Instance.new("ImageButton")
+floatBtn.Name = "FloatingIcon"
+floatBtn.Size = UDim2.new(0, 56, 0, 56)
+floatBtn.Position = UDim2.new(0, 20, 0.5, -28)
+floatBtn.BackgroundColor3 = PANEL_DARK
+floatBtn.Image = "http://www.roblox.com/asset/?id=6023426915"
+floatBtn.ScaleType = Enum.ScaleType.Fit
+floatBtn.Visible = false
+floatBtn.Active = true
+floatBtn.ZIndex = 200
+floatBtn.Parent = gui
+addCorner(floatBtn, 14)
+addStroke(floatBtn, ACCENT, 1.8, 0.1)
+
+local statusDot = Instance.new("Frame")
+statusDot.Size = UDim2.new(0, 12, 0, 12)
+statusDot.Position = UDim2.new(1, -16, 0, 4)
+statusDot.BackgroundColor3 = Color3.fromRGB(120, 120, 128)
+statusDot.BorderSizePixel = 0
+statusDot.ZIndex = 201
+statusDot.Parent = floatBtn
+addCorner(statusDot, 999)
+
+local function updateStatusDot()
+	local active = AutoRushEnabled or AutoRaidBossEnabled or AutoEatEnabled or AutoCookEnabled or AntiAfkEnabled
+	statusDot.BackgroundColor3 = active and Color3.fromRGB(46, 204, 113) or Color3.fromRGB(120, 120, 128)
+end
+
+-- หน้าต่างหลัก
+local mainWin = Instance.new("Frame")
+mainWin.Name = "MainWindow"
+mainWin.Size = UDim2.new(0, 780, 0, 470)
+mainWin.Position = UDim2.new(0.5, -390, 0.5, -235)
+mainWin.BackgroundColor3 = BG_DARK
+mainWin.BorderSizePixel = 0
+mainWin.Active = true
+mainWin.Parent = gui
+addCorner(mainWin, 12)
+addStroke(mainWin, ACCENT, 1.5, 0.25)
+
+local winGrad = Instance.new("UIGradient")
+winGrad.Color = ColorSequence.new({
+	ColorSequenceKeypoint.new(0, Color3.fromRGB(46, 12, 24)),
+	ColorSequenceKeypoint.new(0.5, Color3.fromRGB(18, 10, 15)),
+	ColorSequenceKeypoint.new(1, Color3.fromRGB(12, 8, 11)),
+})
+winGrad.Rotation = 15
+winGrad.Parent = mainWin
+
+-- Top Bar
+local topBar = Instance.new("Frame")
+topBar.Size = UDim2.new(1, 0, 0, 42)
+topBar.BackgroundColor3 = Color3.fromRGB(32, 10, 18)
+topBar.BorderSizePixel = 0
+topBar.Parent = mainWin
+addCorner(topBar, 12)
+
+local titleLbl = Instance.new("TextLabel")
+titleLbl.Size = UDim2.new(0, 160, 1, 0)
+titleLbl.Position = UDim2.new(0, 14, 0, 0)
+titleLbl.BackgroundTransparency = 1
+titleLbl.Text = "Anime Pixel Legends"
+titleLbl.TextColor3 = ACCENT
+titleLbl.Font = Enum.Font.GothamBold
+titleLbl.TextSize = 15
+titleLbl.TextXAlignment = Enum.TextXAlignment.Left
+titleLbl.Parent = topBar
+
+local statsLbl = Instance.new("TextLabel")
+statsLbl.Size = UDim2.new(0, 220, 1, 0)
+statsLbl.Position = UDim2.new(0.5, -180, 0, 0)
+statsLbl.BackgroundTransparency = 1
+statsLbl.Text = "FPS: --   PING: --ms   VER: v1.2"
+statsLbl.TextColor3 = TEXT_MUTED
+statsLbl.Font = Enum.Font.Code
+statsLbl.TextSize = 12
+statsLbl.Parent = topBar
+
+local searchBox = Instance.new("TextBox")
+searchBox.Size = UDim2.new(0, 160, 0, 26)
+searchBox.Position = UDim2.new(1, -242, 0.5, -13)
+searchBox.BackgroundColor3 = Color3.fromRGB(18, 10, 14)
+searchBox.TextColor3 = TEXT_MAIN
+searchBox.PlaceholderText = "Search..."
+searchBox.PlaceholderColor3 = TEXT_MUTED
+searchBox.Text = ""
+searchBox.Font = Enum.Font.Gotham
+searchBox.TextSize = 12
+searchBox.ClearTextOnFocus = false
+searchBox.Parent = topBar
+addCorner(searchBox, 6)
+addStroke(searchBox, ACCENT, 1, 0.6)
+
+local function makeTopBtn(text, xPos, bg, cb)
+	local b = Instance.new("TextButton")
+	b.Size = UDim2.new(0, 30, 0, 26)
+	b.Position = UDim2.new(1, xPos, 0.5, -13)
+	b.BackgroundColor3 = bg
+	b.Text = text
+	b.TextColor3 = TEXT_MAIN
+	b.Font = Enum.Font.GothamBold
+	b.TextSize = 14
+	b.Parent = topBar
+	addCorner(b, 6)
+	b.MouseButton1Click:Connect(cb)
+	return b
+end
+
+local function setMinimized(state)
+	if isDestroyed then return end
+	isMinimized = state
+	mainWin.Visible = not isMinimized
+	floatBtn.Visible = isMinimized
+	updateStatusDot()
+end
+
+makeTopBtn("—", -74, Color3.fromRGB(58, 22, 34), function()
+	setMinimized(true)
+end)
+
+makeTopBtn("×", -38, Color3.fromRGB(175, 22, 42), function()
+	isDestroyed = true
+	stopAllLoops()
+	gui:Destroy()
+end)
+
+-- ลากหน้าต่างหลักจาก TopBar
+do
+	local dragging, startInput, startPos
+	topBar.InputBegan:Connect(function(inp)
+		if inp.UserInputType == Enum.UserInputType.MouseButton1 or inp.UserInputType == Enum.UserInputType.Touch then
+			dragging = true
+			startInput = inp.Position
+			startPos = mainWin.Position
+		end
+	end)
+	UserInputService.InputChanged:Connect(function(inp)
+		if dragging and (inp.UserInputType == Enum.UserInputType.MouseMovement or inp.UserInputType == Enum.UserInputType.Touch) then
+			local d = inp.Position - startInput
+			mainWin.Position = UDim2.new(startPos.X.Scale, startPos.X.Offset + d.X, startPos.Y.Scale, startPos.Y.Offset + d.Y)
+		end
+	end)
+	UserInputService.InputEnded:Connect(function(inp)
+		if inp.UserInputType == Enum.UserInputType.MouseButton1 or inp.UserInputType == Enum.UserInputType.Touch then
+			dragging = false
+		end
+	end)
+end
+
+-- ลากไอคอนลอย
+do
+	local dragging, moved, startInput, startPos = false, false, nil, nil
+	floatBtn.InputBegan:Connect(function(inp)
+		if isDestroyed then return end
+		if inp.UserInputType == Enum.UserInputType.MouseButton1 or inp.UserInputType == Enum.UserInputType.Touch then
+			dragging = true
+			moved = false
+			startInput = inp.Position
+			startPos = floatBtn.Position
+		end
+	end)
+	UserInputService.InputChanged:Connect(function(inp)
+		if not dragging or isDestroyed then return end
+		if inp.UserInputType == Enum.UserInputType.MouseMovement or inp.UserInputType == Enum.UserInputType.Touch then
+			local d = inp.Position - startInput
+			if d.Magnitude > 4 then moved = true end
+			floatBtn.Position = UDim2.new(startPos.X.Scale, startPos.X.Offset + d.X, startPos.Y.Scale, startPos.Y.Offset + d.Y)
+		end
+	end)
+	UserInputService.InputEnded:Connect(function(inp)
+		if inp.UserInputType == Enum.UserInputType.MouseButton1 or inp.UserInputType == Enum.UserInputType.Touch then
+			dragging = false
+		end
+	end)
+	floatBtn.MouseButton1Click:Connect(function()
+		if isDestroyed then return end
+		if moved then moved = false return end
+		setMinimized(false)
+	end)
+end
+
+-- คีย์ลัด RightControl
+local lastToggle = 0
+UserInputService.InputBegan:Connect(function(inp, _gp)
+	if isDestroyed then return end
+	if inp.KeyCode == TOGGLE_KEY then
+		local now = os.clock()
+		if now - lastToggle < 0.2 then return end
+		lastToggle = now
+		setMinimized(not isMinimized)
+	end
+end)
+
+-- Body: Sidebar + Content
+local body = Instance.new("Frame")
+body.Size = UDim2.new(1, 0, 1, -66)
+body.Position = UDim2.new(0, 0, 0, 42)
+body.BackgroundTransparency = 1
+body.Parent = mainWin
+
+local sidebar = Instance.new("Frame")
+sidebar.Size = UDim2.new(0, 175, 1, 0)
+sidebar.BackgroundColor3 = PANEL_DARK
+sidebar.BorderSizePixel = 0
+sidebar.Parent = body
+
+local sideList = Instance.new("UIListLayout")
+sideList.Padding = UDim.new(0, 6)
+sideList.Parent = sidebar
+
+local sidePad = Instance.new("UIPadding")
+sidePad.PaddingTop = UDim.new(0, 10)
+sidePad.PaddingLeft = UDim.new(0, 8)
+sidePad.PaddingRight = UDim.new(0, 8)
+sidePad.Parent = sidebar
+
+local contentArea = Instance.new("Frame")
+contentArea.Size = UDim2.new(1, -187, 1, -10)
+contentArea.Position = UDim2.new(0, 182, 0, 6)
+contentArea.BackgroundTransparency = 1
+contentArea.Parent = body
+
+-- Footer
+local footer = Instance.new("TextLabel")
+footer.Size = UDim2.new(1, 0, 0, 24)
+footer.Position = UDim2.new(0, 0, 1, -24)
+footer.BackgroundColor3 = Color3.fromRGB(20, 9, 13)
+footer.BorderSizePixel = 0
+footer.Text = "Kimmy • Anime Pixel Legends v1.2"
+footer.TextColor3 = TEXT_MUTED
+footer.Font = Enum.Font.Gotham
+footer.TextSize = 11
+footer.Parent = mainWin
+
+-- ระบบ Tab + Collapsible Section + Controls
+local tabs = {}
+local searchableRows = {}
+
+local function createTab(name)
+	local page = Instance.new("ScrollingFrame")
+	page.Name = name .. "_Page"
+	page.Size = UDim2.new(1, 0, 1, 0)
+	page.BackgroundTransparency = 1
+	page.ScrollBarThickness = 4
+	page.ScrollBarImageColor3 = ACCENT
+	page.CanvasSize = UDim2.new(0, 0, 0, 0)
+	page.AutomaticCanvasSize = Enum.AutomaticSize.Y
+	page.Visible = false
+	page.Parent = contentArea
+
+	local layout = Instance.new("UIListLayout")
+	layout.Padding = UDim.new(0, 10)
+	layout.Parent = page
+
+	local btn = Instance.new("TextButton")
+	btn.Size = UDim2.new(1, 0, 0, 36)
+	btn.BackgroundColor3 = Color3.fromRGB(36, 15, 22)
+	btn.Text = "  " .. name
+	btn.TextColor3 = TEXT_MUTED
+	btn.Font = Enum.Font.GothamSemibold
+	btn.TextSize = 13
+	btn.TextXAlignment = Enum.TextXAlignment.Left
+	btn.Parent = sidebar
+	addCorner(btn, 7)
+
+	local bar = Instance.new("Frame")
+	bar.Size = UDim2.new(0, 3, 0.7, 0)
+	bar.Position = UDim2.new(0, 0, 0.15, 0)
+	bar.BackgroundColor3 = ACCENT
+	bar.Visible = false
+	bar.Parent = btn
+	addCorner(bar, 2)
+
+	btn.MouseButton1Click:Connect(function()
+		for _, t in pairs(tabs) do
+			t.page.Visible = false
+			t.btn.TextColor3 = TEXT_MUTED
+			t.bar.Visible = false
+		end
+		page.Visible = true
+		btn.TextColor3 = TEXT_MAIN
+		bar.Visible = true
+	end)
+
+	local entry = { page = page, btn = btn, bar = bar }
+	table.insert(tabs, entry)
+	if #tabs == 1 then
+		page.Visible = true
+		btn.TextColor3 = TEXT_MAIN
+		bar.Visible = true
+	end
+	return page
+end
+
+local function createSection(parentPage, title)
+	local sec = Instance.new("Frame")
+	sec.Size = UDim2.new(1, -6, 0, 42)
+	sec.AutomaticSize = Enum.AutomaticSize.Y
+	sec.BackgroundColor3 = CARD_DARK
+	sec.Parent = parentPage
+	addCorner(sec, 9)
+	addStroke(sec, ACCENT, 1.2, 0.35)
+
+	local header = Instance.new("TextButton")
+	header.Size = UDim2.new(1, 0, 0, 38)
+	header.BackgroundTransparency = 1
+	header.Text = "  " .. title
+	header.TextColor3 = TEXT_MAIN
+	header.Font = Enum.Font.GothamBold
+	header.TextSize = 14
+	header.TextXAlignment = Enum.TextXAlignment.Left
+	header.Parent = sec
+
+	local arrow = Instance.new("TextLabel")
+	arrow.Size = UDim2.new(0, 28, 1, 0)
+	arrow.Position = UDim2.new(1, -32, 0, 0)
+	arrow.BackgroundTransparency = 1
+	arrow.Text = "v"
+	arrow.TextColor3 = ACCENT
+	arrow.Font = Enum.Font.GothamBold
+	arrow.TextSize = 13
+	arrow.Parent = header
+
+	local bodyHolder = Instance.new("Frame")
+	bodyHolder.Size = UDim2.new(1, -16, 0, 0)
+	bodyHolder.Position = UDim2.new(0, 8, 0, 40)
+	bodyHolder.AutomaticSize = Enum.AutomaticSize.Y
+	bodyHolder.BackgroundTransparency = 1
+	bodyHolder.Parent = sec
+
+	local list = Instance.new("UIListLayout")
+	list.Padding = UDim.new(0, 8)
+	list.Parent = bodyHolder
+
+	local pad = Instance.new("UIPadding")
+	pad.PaddingBottom = UDim.new(0, 10)
+	pad.Parent = bodyHolder
+
+	local open = true
+	header.MouseButton1Click:Connect(function()
+		open = not open
+		bodyHolder.Visible = open
+		arrow.Text = open and "v" or "^"
+	end)
+
+	return bodyHolder
+end
+
+local function addToggleRow(parent, labelText, defaultVal, callback)
+	local row = Instance.new("Frame")
+	row.Size = UDim2.new(1, 0, 0, 36)
+	row.BackgroundColor3 = PANEL_DARK
+	row.Parent = parent
+	addCorner(row, 7)
+
+	local lbl = Instance.new("TextLabel")
+	lbl.Size = UDim2.new(1, -70, 1, 0)
+	lbl.Position = UDim2.new(0, 12, 0, 0)
+	lbl.BackgroundTransparency = 1
+	lbl.Text = labelText
+	lbl.TextColor3 = TEXT_MAIN
+	lbl.Font = Enum.Font.Gotham
+	lbl.TextSize = 13
+	lbl.TextXAlignment = Enum.TextXAlignment.Left
+	lbl.Parent = row
+
+	local state = defaultVal and true or false
+	local pill = Instance.new("TextButton")
+	pill.Size = UDim2.new(0, 46, 0, 24)
+	pill.Position = UDim2.new(1, -56, 0.5, -12)
+	pill.BackgroundColor3 = state and ACCENT or Color3.fromRGB(65, 55, 62)
+	pill.Text = ""
+	pill.Parent = row
+	addCorner(pill, 999)
+
+	local knob = Instance.new("Frame")
+	knob.Size = UDim2.new(0, 18, 0, 18)
+	knob.Position = state and UDim2.new(1, -21, 0.5, -9) or UDim2.new(0, 3, 0.5, -9)
+	knob.BackgroundColor3 = Color3.fromRGB(255, 255, 255)
+	knob.Parent = pill
+	addCorner(knob, 999)
+
+	local function setVal(v)
+		state = v
+		pill.BackgroundColor3 = state and ACCENT or Color3.fromRGB(65, 55, 62)
+		knob.Position = state and UDim2.new(1, -21, 0.5, -9) or UDim2.new(0, 3, 0.5, -9)
+		callback(state)
+		saveConfig(false)
+	end
+
+	pill.MouseButton1Click:Connect(function()
+		setVal(not state)
+	end)
+
+	table.insert(searchableRows, { text = string.lower(labelText), row = row })
+	return setVal
+end
+
+local function addDropdownRow(parent, labelText, options, defaultOption, callback)
+	local wrap = Instance.new("Frame")
+	wrap.Size = UDim2.new(1, 0, 0, 62)
+	wrap.AutomaticSize = Enum.AutomaticSize.Y
+	wrap.BackgroundTransparency = 1
+	wrap.Parent = parent
+
+	local lbl = Instance.new("TextLabel")
+	lbl.Size = UDim2.new(1, 0, 0, 20)
+	lbl.BackgroundTransparency = 1
+	lbl.Text = labelText
+	lbl.TextColor3 = TEXT_MUTED
+	lbl.Font = Enum.Font.GothamSemibold
+	lbl.TextSize = 12
+	lbl.TextXAlignment = Enum.TextXAlignment.Left
+	lbl.Parent = wrap
+
+	local box = Instance.new("TextButton")
+	box.Size = UDim2.new(1, 0, 0, 34)
+	box.Position = UDim2.new(0, 0, 0, 22)
+	box.BackgroundColor3 = Color3.fromRGB(58, 12, 26)
+	box.Text = "  " .. tostring(defaultOption)
+	box.TextColor3 = TEXT_MAIN
+	box.Font = Enum.Font.GothamMedium
+	box.TextSize = 13
+	box.TextXAlignment = Enum.TextXAlignment.Left
+	box.Parent = wrap
+	addCorner(box, 7)
+	addStroke(box, ACCENT, 1, 0.35)
+
+	local menu = Instance.new("Frame")
+	menu.Size = UDim2.new(1, 0, 0, #options * 30)
+	menu.Position = UDim2.new(0, 0, 0, 58)
+	menu.BackgroundColor3 = Color3.fromRGB(28, 10, 18)
+	menu.Visible = false
+	menu.ZIndex = 60
+	menu.Parent = wrap
+	addCorner(menu, 7)
+	addStroke(menu, ACCENT, 1.2, 0.2)
+
+	local mLayout = Instance.new("UIListLayout")
+	mLayout.Parent = menu
+
+	for _, opt in ipairs(options) do
+		local item = Instance.new("TextButton")
+		item.Size = UDim2.new(1, 0, 0, 30)
+		item.BackgroundColor3 = Color3.fromRGB(28, 10, 18)
+		item.Text = "  " .. tostring(opt)
+		item.TextColor3 = TEXT_MAIN
+		item.Font = Enum.Font.Gotham
+		item.TextSize = 13
+		item.TextXAlignment = Enum.TextXAlignment.Left
+		item.ZIndex = 61
+		item.Parent = menu
+
+		item.MouseButton1Click:Connect(function()
+			box.Text = "  " .. tostring(opt)
+			menu.Visible = false
+			wrap.Size = UDim2.new(1, 0, 0, 62)
+			callback(opt)
+			saveConfig(false)
+		end)
+	end
+
+	box.MouseButton1Click:Connect(function()
+		menu.Visible = not menu.Visible
+		wrap.Size = UDim2.new(1, 0, 0, menu.Visible and (62 + #options * 30 + 4) or 62)
+	end)
+
+	table.insert(searchableRows, { text = string.lower(labelText), row = wrap })
+end
+
+-- สร้างแท็บและฟีเจอร์
+local mainPage = createTab("MainFarm")
+local miscPage = createTab("Misc")
+
+local bossSec = createSection(mainPage, "Boss Modes")
+
+-- Auto Rush
+local setAutoRushUI = addToggleRow(bossSec, "Auto Boss Rush", false, function(t)
+	AutoRushEnabled = t
+	updateStatusDot()
+	rushSession = rushSession + 1
+	local currentSession = rushSession
+
+	if AutoRushEnabled then
+		lastRushTileRefresh = 0
+		task.spawn(function()
+			while AutoRushEnabled and currentSession == rushSession and not isDestroyed do
+				if not isInsideRush and not isRushRunning then
+					if (os.clock() - lastRushTileRefresh) >= RUSH_POLL_INTERVAL then
+						refreshRushTileViaPlayClose()
+					end
+				end
+
+				if isRushReady() then
+					isRushRunning = true
+
+					if isInsideRaid then
+						leaveRaid()
+						task.wait(0.4)
+					end
+
+					if not AutoRushEnabled or currentSession ~= rushSession or isDestroyed then
+						leaveRush()
+						break
+					end
+
+					local okStart, resStart = pcall(function()
+						return RushRemote:InvokeServer("start", "bijuu")
+					end)
+					if not okStart then
+						warn("[Auto Rush] start failed:", resStart)
+						leaveRush()
+						task.wait(2)
+					else
+						isInsideRush = true
+
+						while AutoRushEnabled and currentSession == rushSession and not isDestroyed do
+							if isRushInfiniteFinished() or not isRushReady() then
+								break
+							end
+
+							local okCont, resCont = pcall(function()
+								return RushRemote:InvokeServer("continue")
+							end)
+							if not okCont then
+								warn("[Auto Rush] continue failed:", resCont)
+								task.wait(1)
+							else
+								task.wait(0.5)
+							end
+						end
+
+						local openedPlay, playReason = clickPlayTabAndVerify(1.5)
+						if not openedPlay then
+							warn("[Auto Rush] Tab_play check:", playReason)
+						else
+							task.wait(0.35)
+							local closedPlay, closeReason = closeHubPlayAndVerify(1.5)
+							if not closedPlay then
+								warn("[Auto Rush] Hub_play Close check:", closeReason)
+							end
+						end
+						task.wait(0.4)
+
+						leaveRush()
+						updateStatusDot()
+						task.wait(1.5)
+					end
+				else
+					isRushRunning = false
+					task.wait(1)
+				end
+			end
+
+			leaveRush()
+			updateStatusDot()
+		end)
+	else
+		leaveRush()
+		updateStatusDot()
+	end
+end)
+
+-- Raid Boss Dropdown
+addDropdownRow(bossSec, "Raid Boss", { "raid_gun", "rb_golem", "rb_twin", "krampus" }, selectedRaidBoss, function(opt)
+	local nextBoss = tostring(opt)
+	if nextBoss == selectedRaidBoss then return end
+	selectedRaidBoss = nextBoss
+	requestRaidRestart()
+end)
+
+-- Raid Difficulty Dropdown
+addDropdownRow(bossSec, "Raid Difficulty", { "Normal", "Nightmare", "Abyss" }, difficultyReverseMap[selectedRaidTier] or "Normal", function(opt)
+	local nextTier = difficultyMap[tostring(opt)] or 1
+	if nextTier == selectedRaidTier then return end
+	selectedRaidTier = nextTier
+	requestRaidRestart()
+end)
+
+-- Auto Raid Boss
+local setAutoRaidUI = addToggleRow(bossSec, "Auto Raid Boss", false, function(t)
+	AutoRaidBossEnabled = t
+	updateStatusDot()
+	raidBossSession = raidBossSession + 1
+	local currentSession = raidBossSession
+
+	if AutoRaidBossEnabled then
+		raidConfigVersion = raidConfigVersion + 1
+		task.spawn(function()
+			while AutoRaidBossEnabled and currentSession == raidBossSession and not isDestroyed do
+				local configVerAtStart = raidConfigVersion
+				runRaidBossOnce(currentSession, configVerAtStart)
+
+				local waitElapsed = 0
+				local wokeByConfig = false
+				local conn = raidWakeEvent.Event:Connect(function()
+					wokeByConfig = true
+				end)
+
+				while waitElapsed < 3 and not wokeByConfig and AutoRaidBossEnabled and currentSession == raidBossSession and not isDestroyed do
+					if (isRushRunning or (AutoRushEnabled and isRushReady())) and isInsideRaid then
+						leaveRaid()
+						break
+					end
+					task.wait(0.25)
+					waitElapsed = waitElapsed + 0.25
+				end
+
+				conn:Disconnect()
+			end
+
+			leaveRaid()
+			updateStatusDot()
+		end)
+	else
+		leaveRaid()
+		updateStatusDot()
+	end
+end)
+
+-- Food / Buffs Section
+local foodSec = createSection(mainPage, "Food / Buffs")
+
+addDropdownRow(foodSec, "Food", { "taiyaki" }, selectedFood, function(opt)
+	selectedFood = tostring(opt)
+end)
+
+addDropdownRow(foodSec, "Cook Amount", { "1", "5", "10", "25" }, tostring(selectedCookAmount), function(opt)
+	local amt = tonumber(opt) or 1
+	selectedCookAmount = math.max(1, math.floor(amt))
+end)
+
+local setAutoCookUI = addToggleRow(foodSec, "Auto Cook", false, function(t)
+	AutoCookEnabled = t
+	updateStatusDot()
+	autoCookSession = autoCookSession + 1
+	local currentSession = autoCookSession
+
+	if AutoCookEnabled then
+		task.spawn(function()
+			while AutoCookEnabled and currentSession == autoCookSession and not isDestroyed do
+				local okCook, resCook = pcall(function()
+					return RamenRemote:InvokeServer("cook", selectedFood, selectedCookAmount)
+				end)
+				if not okCook then
+					warn("[Auto Cook] cook failed:", resCook)
+					task.wait(10)
+				else
+					task.wait(autoCookDelay)
+				end
+			end
+			updateStatusDot()
+		end)
+	else
+		updateStatusDot()
+	end
+end)
+
+local setAutoEatUI = addToggleRow(foodSec, "Auto Eat", false, function(t)
+	AutoEatEnabled = t
+	updateStatusDot()
+	autoEatSession = autoEatSession + 1
+	local currentSession = autoEatSession
+
+	if AutoEatEnabled then
+		task.spawn(function()
+			while AutoEatEnabled and currentSession == autoEatSession and not isDestroyed do
+				local okEat, resEat = pcall(function()
+					return RamenRemote:InvokeServer("eat", selectedFood, false)
+				end)
+				if not okEat then
+					warn("[Auto Eat] eat failed:", resEat)
+					task.wait(10)
+				else
+					task.wait(autoEatDelay)
+				end
+			end
+			updateStatusDot()
+		end)
+	else
+		updateStatusDot()
+	end
+end)
+
+-- Misc Section
+local miscSec = createSection(miscPage, "Controls")
+addToggleRow(miscSec, "Show Floating Icon", false, function(t)
+	setMinimized(t)
+end)
+
+local setAntiAfkUI = addToggleRow(miscSec, "Anti-AFK", false, function(t)
+	setAntiAfk(t)
+	updateStatusDot()
+end)
+
+local setAutoSaveUI = addToggleRow(miscSec, "Auto Save Config", AutoSaveEnabled, function(t)
+	AutoSaveEnabled = t
+	if AutoSaveEnabled then
+		saveConfig(true)
+	end
+end)
+
+local setAutoReexecUI = addToggleRow(miscSec, "Auto Run After Rejoin", AutoReexecEnabled, function(t)
+	AutoReexecEnabled = t
+	if AutoReexecEnabled then
+		queueAutoReexec()
+	else
+		reexecQueued = false
+	end
+end)
+
+-- คืนค่า Toggle ที่บันทึกไว้เมื่อเปิดสคริปต์
+if savedCfg and savedCfg.AutoSaveEnabled then
+	isLoadingConfig = true
+	if savedCfg.AutoRushEnabled then setAutoRushUI(true) end
+	if savedCfg.AutoRaidBossEnabled then setAutoRaidUI(true) end
+	if savedCfg.AutoCookEnabled then setAutoCookUI(true) end
+	if savedCfg.AutoEatEnabled then setAutoEatUI(true) end
+	if savedCfg.AntiAfkEnabled then setAntiAfkUI(true) end
+	isLoadingConfig = false
+	if AutoReexecEnabled then
+		queueAutoReexec()
+	end
+end
+
+-- ค้นหาฟีเจอร์ใน Search Box
+searchBox:GetPropertyChangedSignal("Text"):Connect(function()
+	local q = string.lower(searchBox.Text)
+	for _, item in ipairs(searchableRows) do
+		item.row.Visible = (q == "" or string.find(item.text, q, 1, true) ~= nil)
+	end
+end)
+
+-- อัปเดต FPS / PING แบบเบา ๆ
+local accTime, frames = 0, 0
+RunService.RenderStepped:Connect(function(dt)
+	if isDestroyed then return end
+	accTime = accTime + dt
+	frames = frames + 1
+	if accTime >= 0.5 then
+		local fps = math.floor(frames / accTime + 0.5)
+		local pingMs = 0
+		pcall(function()
+			pingMs = math.floor(Stats.Network.ServerStatsItem["Data Ping"]:GetValue() + 0.5)
+		end)
+		statsLbl.Text = string.format("FPS: %d   PING: %dms   VER: v1.2", fps, pingMs)
+		accTime = 0
+		frames = 0
+	end
+end)
