@@ -81,6 +81,26 @@ local function isHubPlayVisible()
 	return hub ~= nil and isGuiVisibleChain(hub)
 end
 
+-- Helper RaidResult / RaidBack
+local function getRaidResultInstance()
+	local pg = LocalPlayer:FindFirstChild("PlayerGui")
+	local rb = pg and pg:FindFirstChild("RollBrawl")
+	local hud = rb and rb:FindFirstChild("HUD")
+	return hud and hud:FindFirstChild("RaidResult") or nil
+end
+
+local function isRaidResultVisible()
+	local raidResult = getRaidResultInstance()
+	return raidResult ~= nil and isGuiVisibleChain(raidResult)
+end
+
+local function getRaidBackInstance()
+	local raidResult = getRaidResultInstance()
+	local panel = raidResult and raidResult:FindFirstChild("panel")
+	local body = panel and panel:FindFirstChild("Body")
+	return body and body:FindFirstChild("RaidBack") or nil
+end
+
 local function fireButtonSignals(btn)
 	local fired = false
 	if btn:IsA("GuiButton") then
@@ -177,6 +197,46 @@ end
 
 local function closeHubPlayAndVerify(timeout)
 	return triggerTargetsAndWait(getHubPlayCloseInstance(), timeout or 1.5, false)
+end
+
+local function clickRaidBackAndVerify(timeout)
+	local rootInst = getRaidBackInstance()
+	if not rootInst then
+		return false, "RaidBack not found"
+	end
+	if not isRaidResultVisible() then
+		return true, "RaidResult already closed"
+	end
+
+	local targets = {}
+	if rootInst:IsA("GuiObject") then
+		table.insert(targets, rootInst)
+	end
+	for _, d in ipairs(rootInst:GetDescendants()) do
+		if d:IsA("GuiButton") then
+			table.insert(targets, d)
+		end
+	end
+
+	local anyFired = false
+	local waitLimit = timeout or 1.5
+	for _, target in ipairs(targets) do
+		if fireButtonSignals(target) then
+			anyFired = true
+		end
+		local deadline = os.clock() + (waitLimit / math.max(1, #targets))
+		while os.clock() < deadline do
+			if not isRaidResultVisible() then
+				return true, "Closed RaidResult via " .. target:GetFullName()
+			end
+			task.wait(0.08)
+		end
+	end
+
+	if not isRaidResultVisible() then
+		return true, "Closed RaidResult"
+	end
+	return false, anyFired and "Fired RaidBack signals but RaidResult still visible" or "No clickable RaidBack target"
 end
 
 -- Helper เช็กเวลาบอส Rush จาก TileSub
@@ -466,7 +526,16 @@ local function leaveRush()
 end
 
 local function leaveRaid()
-	if not isInsideRaid then return end
+	if not isInsideRaid and not isRaidResultVisible() then return end
+
+	if isRaidResultVisible() then
+		local clickedBack = clickRaidBackAndVerify(1.2)
+		if clickedBack then
+			isInsideRaid = false
+			return
+		end
+	end
+
 	local okBack, resBack = pcall(function()
 		return RaidRemote:InvokeServer("back")
 	end)
@@ -1174,7 +1243,7 @@ addDropdownRow(bossSec, "Raid Difficulty", { "Normal", "Nightmare", "Abyss" }, d
 	requestRaidRestart()
 end)
 
--- Auto Raid Boss
+-- Auto Raid Boss: เมื่อบอสตาย (RaidResult ขึ้น) กด RaidBack ออกทัน แล้วรอเข้าออโต้ต่อ
 local setAutoRaidUI = addToggleRow(bossSec, "Auto Raid Boss", false, function(t)
 	AutoRaidBossEnabled = t
 	updateStatusDot()
@@ -1185,6 +1254,15 @@ local setAutoRaidUI = addToggleRow(bossSec, "Auto Raid Boss", false, function(t)
 		raidConfigVersion = raidConfigVersion + 1
 		task.spawn(function()
 			while AutoRaidBossEnabled and currentSession == raidBossSession and not isDestroyed do
+				if isRaidResultVisible() then
+					local closedOk, backReason = clickRaidBackAndVerify(1.5)
+					if not closedOk then
+						warn("[Auto Raid] RaidBack check:", backReason)
+					end
+					isInsideRaid = false
+					task.wait(0.6)
+				end
+
 				local configVerAtStart = raidConfigVersion
 				runRaidBossOnce(currentSession, configVerAtStart)
 
@@ -1199,8 +1277,19 @@ local setAutoRaidUI = addToggleRow(bossSec, "Auto Raid Boss", false, function(t)
 						leaveRaid()
 						break
 					end
-					task.wait(0.25)
-					waitElapsed = waitElapsed + 0.25
+
+					if isRaidResultVisible() then
+						local closedOk, backReason = clickRaidBackAndVerify(1.5)
+						if not closedOk then
+							warn("[Auto Raid] RaidBack check:", backReason)
+						end
+						isInsideRaid = false
+						task.wait(0.6)
+						break
+					end
+
+					task.wait(0.15)
+					waitElapsed = waitElapsed + 0.15
 				end
 
 				conn:Disconnect()
@@ -1281,7 +1370,6 @@ end)
 
 -- Misc Section
 local miscSec = createSection(miscPage, "Controls")
-
 
 local setAntiAfkUI = addToggleRow(miscSec, "Anti-AFK", true, function(t)
 	setAntiAfk(t)
