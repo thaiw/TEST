@@ -13,6 +13,7 @@ local RemotesFolder = ReplicatedStorage:WaitForChild("Remotes")
 local RushRemote = RemotesFolder:WaitForChild("Rush")
 local RaidRemote = RemotesFolder:WaitForChild("Raid")
 local RamenRemote = RemotesFolder:WaitForChild("Ramen")
+local WorldBossRemote = RemotesFolder:WaitForChild("WorldBoss")
 
 -- ล้าง UI เก่า
 for _, name in ipairs({ "FluxLib", "KimmyFloatingIcon", "KimmyCrimsonUI" }) do
@@ -32,7 +33,7 @@ local RUSH_POLL_INTERVAL = 120 -- เช็กบอส Rush โดยเปิ�
 -- Config / Auto Re-execute
 local CONFIG_FILE = "KimmyCrimsonConfig.json"
 local SCRIPT_CACHE_FILE = "KimmyCrimsonScript.lua"
-local SCRIPT_URL = "https://raw.githubusercontent.com/thaiw/TEST/refs/heads/main/Anime-Pixel-Legends.lua" -- ใส่ลิงก์ raw ของสคริปต์ถ้ามี เช่น "https://raw.githubusercontent.com/..."
+local SCRIPT_URL = "https://raw.githubusercontent.com/thaiw/TEST/refs/heads/main/Anime-Pixel-Legends.lua"
 
 local function getQueueOnTeleportFn()
 	if typeof(queue_on_teleport) == "function" then return queue_on_teleport end
@@ -101,6 +102,28 @@ local function getRaidBackInstance()
 	return body and body:FindFirstChild("RaidBack") or nil
 end
 
+-- Helper WorldBossTimer / WorldBossWin / WbFight
+local function getWorldBossTimerInstance()
+	local pg = LocalPlayer:FindFirstChild("PlayerGui")
+	local rb = pg and pg:FindFirstChild("RollBrawl")
+	local hud = rb and rb:FindFirstChild("HUD")
+	return hud and hud:FindFirstChild("WorldBossTimer") or nil
+end
+
+local function isWorldBossTimerVisible()
+	local timer = getWorldBossTimerInstance()
+	return timer ~= nil and isGuiVisibleChain(timer)
+end
+
+local function getWorldBossFightInstance()
+	local pg = LocalPlayer:FindFirstChild("PlayerGui")
+	local rb = pg and pg:FindFirstChild("RollBrawl")
+	local hud = rb and rb:FindFirstChild("HUD")
+	local win = hud and hud:FindFirstChild("WorldBossWin")
+	local panel = win and win:FindFirstChild("panel")
+	return panel and panel:FindFirstChild("WbFight") or nil
+end
+
 local function fireButtonSignals(btn)
 	local fired = false
 	if btn:IsA("GuiButton") then
@@ -151,6 +174,62 @@ local function fireButtonSignals(btn)
 		end
 	end
 	return fired
+end
+
+local function isWorldBossDeadOrClosed(viewRes)
+	if type(viewRes) == "table" then
+		if viewRes.dead == true or viewRes.alive == false or viewRes.ended == true or viewRes.canRetry == false then
+			return true
+		end
+	elseif type(viewRes) == "string" then
+		local low = string.lower(viewRes)
+		if string.find(low, "dead", 1, true) or string.find(low, "defeat", 1, true) or string.find(low, "end", 1, true) then
+			return true
+		end
+	end
+	return false
+end
+
+local function canWorldBossRetry()
+	local wbFight = getWorldBossFightInstance()
+	if wbFight and isGuiVisibleChain(wbFight) then
+		if wbFight:IsA("GuiButton") then
+			return wbFight.Active and wbFight.Visible
+		end
+		return true
+	end
+	return false
+end
+
+local function pollWorldBossView()
+	local ok, res = pcall(function()
+		return WorldBossRemote:InvokeServer("view")
+	end)
+	if not ok or res == nil or res == false then
+		return false, res
+	end
+	if type(res) == "table" and (res.active == false or res.spawned == false or res.open == false or res.dead == true) then
+		return false, res
+	end
+	return true, res
+end
+
+local function isWorldBossFightReady()
+	if isWorldBossTimerVisible() then
+		return true
+	end
+	local viewOk, viewRes = pollWorldBossView()
+	if viewOk and not isWorldBossDeadOrClosed(viewRes) then
+		return true
+	end
+	local wbFight = getWorldBossFightInstance()
+	if wbFight and isGuiVisibleChain(wbFight) then
+		if wbFight:IsA("GuiButton") then
+			return wbFight.Active
+		end
+		return true
+	end
+	return false
 end
 
 local function triggerTargetsAndWait(rootInst, timeout, expectedVisibleState)
@@ -324,6 +403,11 @@ local function isRushReady()
 end
 
 -- State
+local AutoWorldBossEnabled = false
+local isWorldBossRunning = false
+local worldBossSession = 0
+local lastWorldBossClick = 0
+
 local AutoRushEnabled = false
 local isRushRunning = false
 local isInsideRush = false
@@ -381,6 +465,7 @@ local function saveConfig(force)
 		return
 	end
 	local data = {
+		AutoWorldBossEnabled = AutoWorldBossEnabled,
 		AutoRushEnabled = AutoRushEnabled,
 		AutoRaidBossEnabled = AutoRaidBossEnabled,
 		selectedRaidBoss = selectedRaidBoss,
@@ -445,7 +530,7 @@ local function queueAutoReexec()
 end
 
 local function refreshRushTileViaPlayClose()
-	if isDestroyed or isInsideRush or isRushRunning then
+	if isDestroyed or isInsideRush or isRushRunning or isWorldBossRunning then
 		return
 	end
 	local openedPlay, playReason = clickPlayTabAndVerify(1.5)
@@ -511,6 +596,17 @@ local function setAntiAfk(state)
 	end
 end
 
+local function quitWorldBoss()
+	if not isWorldBossRunning then return end
+	local ok, err = pcall(function()
+		return WorldBossRemote:InvokeServer("quit")
+	end)
+	if not ok then
+		warn("[WorldBoss] quit failed:", err)
+	end
+	isWorldBossRunning = false
+end
+
 local function leaveRush()
 	if not isInsideRush and not isRushRunning then return end
 	local okLeave, resLeave = pcall(function()
@@ -546,6 +642,9 @@ local function leaveRaid()
 end
 
 local function stopAllLoops()
+	AutoWorldBossEnabled = false
+	worldBossSession = worldBossSession + 1
+
 	AutoRushEnabled = false
 	rushSession = rushSession + 1
 
@@ -562,6 +661,7 @@ local function stopAllLoops()
 
 	setAntiAfk(false)
 
+	quitWorldBoss()
 	leaveRush()
 	leaveRaid()
 end
@@ -576,9 +676,9 @@ local function requestRaidRestart()
 	end
 end
 
-local function waitForRushToFinish(checkActiveFn)
-	while isRushRunning and not isDestroyed and checkActiveFn() do
-		task.wait(0.5)
+local function waitForHighPriorityBosses(checkActiveFn)
+	while (isWorldBossRunning or isRushRunning) and not isDestroyed and checkActiveFn() do
+		task.wait(0.4)
 	end
 end
 
@@ -587,11 +687,11 @@ local function runRaidBossOnce(currentSession, expectedConfigVer)
 		return
 	end
 
-	if isRushRunning then
+	if isWorldBossRunning or isRushRunning or (AutoWorldBossEnabled and isWorldBossFightReady()) then
 		if isInsideRaid then
 			leaveRaid()
 		end
-		waitForRushToFinish(function()
+		waitForHighPriorityBosses(function()
 			return AutoRaidBossEnabled and currentSession == raidBossSession
 		end)
 		task.wait(0.5)
@@ -601,7 +701,7 @@ local function runRaidBossOnce(currentSession, expectedConfigVer)
 		task.wait(math.max(0, rushCooldownUntil - os.clock()))
 	end
 
-	if not AutoRaidBossEnabled or currentSession ~= raidBossSession or expectedConfigVer ~= raidConfigVersion or isDestroyed or isRushRunning then
+	if not AutoRaidBossEnabled or currentSession ~= raidBossSession or expectedConfigVer ~= raidConfigVersion or isDestroyed or isWorldBossRunning or isRushRunning then
 		return
 	end
 
@@ -613,7 +713,7 @@ local function runRaidBossOnce(currentSession, expectedConfigVer)
 		return
 	end
 
-	if not AutoRaidBossEnabled or currentSession ~= raidBossSession or expectedConfigVer ~= raidConfigVersion or isDestroyed or isRushRunning then
+	if not AutoRaidBossEnabled or currentSession ~= raidBossSession or expectedConfigVer ~= raidConfigVersion or isDestroyed or isWorldBossRunning or isRushRunning then
 		return
 	end
 
@@ -688,7 +788,7 @@ statusDot.Parent = floatBtn
 addCorner(statusDot, 999)
 
 local function updateStatusDot()
-	local active = AutoRushEnabled or AutoRaidBossEnabled or AutoEatEnabled or AutoCookEnabled or AntiAfkEnabled
+	local active = AutoWorldBossEnabled or AutoRushEnabled or AutoRaidBossEnabled or AutoEatEnabled or AutoCookEnabled or AntiAfkEnabled
 	statusDot.BackgroundColor3 = active and Color3.fromRGB(46, 204, 113) or Color3.fromRGB(120, 120, 128)
 end
 
@@ -736,7 +836,7 @@ local statsLbl = Instance.new("TextLabel")
 statsLbl.Size = UDim2.new(0, 220, 1, 0)
 statsLbl.Position = UDim2.new(0.5, -180, 0, 0)
 statsLbl.BackgroundTransparency = 1
-statsLbl.Text = "FPS: --   PING: --ms   VER: v1.2"
+statsLbl.Text = "FPS: --   PING: --ms   VER: v1.3"
 statsLbl.TextColor3 = TEXT_MUTED
 statsLbl.Font = Enum.Font.Code
 statsLbl.TextSize = 12
@@ -892,7 +992,7 @@ footer.Size = UDim2.new(1, 0, 0, 24)
 footer.Position = UDim2.new(0, 0, 1, -24)
 footer.BackgroundColor3 = Color3.fromRGB(20, 9, 13)
 footer.BorderSizePixel = 0
-footer.Text = "Kimmy • Anime Pixel Legends v1.2"
+footer.Text = "Kimmy • Anime Pixel Legends v1.3"
 footer.TextColor3 = TEXT_MUTED
 footer.Font = Enum.Font.Gotham
 footer.TextSize = 11
@@ -1140,7 +1240,90 @@ local miscPage = createTab("Misc")
 
 local bossSec = createSection(mainPage, "Boss Modes")
 
--- Auto Rush
+-- Auto World Boss (สิทธิ์สูงสุด: World Boss > Rush > Raid)
+local setAutoWorldBossUI = addToggleRow(bossSec, "Auto World Boss", false, function(t)
+	AutoWorldBossEnabled = t
+	updateStatusDot()
+	worldBossSession = worldBossSession + 1
+	local currentSession = worldBossSession
+
+	if AutoWorldBossEnabled then
+		task.spawn(function()
+			while AutoWorldBossEnabled and currentSession == worldBossSession and not isDestroyed do
+				local viewOk, viewRes = pollWorldBossView()
+				local timerReady = isWorldBossTimerVisible()
+				local ready = (viewOk and not isWorldBossDeadOrClosed(viewRes)) or timerReady
+
+				if ready then
+					isWorldBossRunning = true
+
+					if isInsideRaid then
+						leaveRaid()
+						task.wait(0.25)
+					end
+					if isInsideRush or isRushRunning then
+						leaveRush()
+						task.wait(0.35)
+					end
+
+					if (os.clock() - lastWorldBossClick) >= 1.2 then
+						local okFight, resFight = pcall(function()
+							return WorldBossRemote:InvokeServer("fight")
+						end)
+						if okFight then
+							lastWorldBossClick = os.clock()
+						else
+							warn("[Auto World Boss] fight failed:", resFight)
+						end
+					end
+
+					-- เฝ้าระหว่างสู้: แพ้ให้ลองใหม่ (again), บอสตายหรือลองต่อไม่ได้ให้ quit ออกทันที
+					while AutoWorldBossEnabled and currentSession == worldBossSession and not isDestroyed do
+						task.wait(1.0)
+
+						local vOk, vRes = pollWorldBossView()
+						if isWorldBossDeadOrClosed(vRes) or (vOk and vRes == false) then
+							quitWorldBoss()
+							break
+						end
+
+						if isRaidResultVisible() then
+							if canWorldBossRetry() then
+								local okAgain, resAgain = pcall(function()
+									return WorldBossRemote:InvokeServer("again")
+								end)
+								if not okAgain then
+									warn("[Auto World Boss] again failed:", resAgain)
+									quitWorldBoss()
+									break
+								end
+							else
+								quitWorldBoss()
+								break
+							end
+						elseif not isWorldBossTimerVisible() and not vOk then
+							quitWorldBoss()
+							break
+						end
+					end
+				else
+					if isWorldBossRunning then
+						quitWorldBoss()
+					end
+					task.wait(1.0)
+				end
+			end
+
+			quitWorldBoss()
+			updateStatusDot()
+		end)
+	else
+		quitWorldBoss()
+		updateStatusDot()
+	end
+end)
+
+-- Auto Rush (สิทธิ์รองจาก World Boss)
 local setAutoRushUI = addToggleRow(bossSec, "Auto Boss Rush", false, function(t)
 	AutoRushEnabled = t
 	updateStatusDot()
@@ -1151,6 +1334,14 @@ local setAutoRushUI = addToggleRow(bossSec, "Auto Boss Rush", false, function(t)
 		lastRushTileRefresh = 0
 		task.spawn(function()
 			while AutoRushEnabled and currentSession == rushSession and not isDestroyed do
+				if isWorldBossRunning or (AutoWorldBossEnabled and isWorldBossFightReady()) then
+					if isInsideRush or isRushRunning then
+						leaveRush()
+					end
+					task.wait(0.4)
+					continue
+				end
+
 				if not isInsideRush and not isRushRunning then
 					if (os.clock() - lastRushTileRefresh) >= RUSH_POLL_INTERVAL then
 						refreshRushTileViaPlayClose()
@@ -1165,7 +1356,7 @@ local setAutoRushUI = addToggleRow(bossSec, "Auto Boss Rush", false, function(t)
 						task.wait(0.4)
 					end
 
-					if not AutoRushEnabled or currentSession ~= rushSession or isDestroyed then
+					if not AutoRushEnabled or currentSession ~= rushSession or isDestroyed or isWorldBossRunning then
 						leaveRush()
 						break
 					end
@@ -1181,6 +1372,9 @@ local setAutoRushUI = addToggleRow(bossSec, "Auto Boss Rush", false, function(t)
 						isInsideRush = true
 
 						while AutoRushEnabled and currentSession == rushSession and not isDestroyed do
+							if isWorldBossRunning or (AutoWorldBossEnabled and isWorldBossFightReady()) then
+								break
+							end
 							if isRushInfiniteFinished() or not isRushReady() then
 								break
 							end
@@ -1196,17 +1390,19 @@ local setAutoRushUI = addToggleRow(bossSec, "Auto Boss Rush", false, function(t)
 							end
 						end
 
-						local openedPlay, playReason = clickPlayTabAndVerify(1.5)
-						if not openedPlay then
-							warn("[Auto Rush] Tab_play check:", playReason)
-						else
-							task.wait(0.35)
-							local closedPlay, closeReason = closeHubPlayAndVerify(1.5)
-							if not closedPlay then
-								warn("[Auto Rush] Hub_play Close check:", closeReason)
+						if not isWorldBossRunning then
+							local openedPlay, playReason = clickPlayTabAndVerify(1.5)
+							if not openedPlay then
+								warn("[Auto Rush] Tab_play check:", playReason)
+							else
+								task.wait(0.35)
+								local closedPlay, closeReason = closeHubPlayAndVerify(1.5)
+								if not closedPlay then
+									warn("[Auto Rush] Hub_play Close check:", closeReason)
+								end
 							end
+							task.wait(0.4)
 						end
-						task.wait(0.4)
 
 						leaveRush()
 						updateStatusDot()
@@ -1243,7 +1439,7 @@ addDropdownRow(bossSec, "Raid Difficulty", { "Normal", "Nightmare", "Abyss" }, d
 	requestRaidRestart()
 end)
 
--- Auto Raid Boss: เมื่อบอสตาย (RaidResult ขึ้น) กด RaidBack ออกทัน แล้วรอเข้าออโต้ต่อ
+-- Auto Raid Boss (สิทธิ์ต่ำสุด: รอ World Boss และ Rush)
 local setAutoRaidUI = addToggleRow(bossSec, "Auto Raid Boss", false, function(t)
 	AutoRaidBossEnabled = t
 	updateStatusDot()
@@ -1273,7 +1469,11 @@ local setAutoRaidUI = addToggleRow(bossSec, "Auto Raid Boss", false, function(t)
 				end)
 
 				while waitElapsed < 3 and not wokeByConfig and AutoRaidBossEnabled and currentSession == raidBossSession and not isDestroyed do
-					if (isRushRunning or (AutoRushEnabled and isRushReady())) and isInsideRaid then
+					local higherBossActive = isWorldBossRunning
+						or (AutoWorldBossEnabled and isWorldBossFightReady())
+						or isRushRunning
+						or (AutoRushEnabled and isRushReady())
+					if higherBossActive and isInsideRaid then
 						leaveRaid()
 						break
 					end
@@ -1371,6 +1571,7 @@ end)
 -- Misc Section
 local miscSec = createSection(miscPage, "Controls")
 
+
 local setAntiAfkUI = addToggleRow(miscSec, "Anti-AFK", true, function(t)
 	setAntiAfk(t)
 	updateStatusDot()
@@ -1395,6 +1596,7 @@ end)
 -- คืนค่า Toggle ที่บันทึกไว้เมื่อเปิดสคริปต์
 if savedCfg and savedCfg.AutoSaveEnabled then
 	isLoadingConfig = true
+	if savedCfg.AutoWorldBossEnabled then setAutoWorldBossUI(true) end
 	if savedCfg.AutoRushEnabled then setAutoRushUI(true) end
 	if savedCfg.AutoRaidBossEnabled then setAutoRaidUI(true) end
 	if savedCfg.AutoCookEnabled then setAutoCookUI(true) end
@@ -1426,7 +1628,7 @@ RunService.RenderStepped:Connect(function(dt)
 		pcall(function()
 			pingMs = math.floor(Stats.Network.ServerStatsItem["Data Ping"]:GetValue() + 0.5)
 		end)
-		statsLbl.Text = string.format("FPS: %d   PING: %dms   VER: v1.2", fps, pingMs)
+		statsLbl.Text = string.format("FPS: %d   PING: %dms   VER: v1.3", fps, pingMs)
 		accTime = 0
 		frames = 0
 	end
