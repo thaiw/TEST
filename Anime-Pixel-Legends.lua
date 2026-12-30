@@ -202,24 +202,6 @@ local function pollWorldBossView()
 	return true, res
 end
 
-local function isWorldBossFightReady()
-	if isWorldBossTimerVisible() then
-		return true
-	end
-	local viewOk, viewRes = pollWorldBossView()
-	if viewOk and not isWorldBossDeadOrClosed(viewRes) then
-		return true
-	end
-	local wbFight = getWorldBossFightInstance()
-	if wbFight and isGuiVisibleChain(wbFight) then
-		if wbFight:IsA("GuiButton") then
-			return wbFight.Active
-		end
-		return true
-	end
-	return false
-end
-
 local function triggerTargetsAndWait(rootInst, timeout, expectedVisibleState)
 	if not rootInst then
 		return false, "Target not found"
@@ -406,7 +388,8 @@ local isLoadingConfig = false
 local WORLD_BOSS_HOURS = { 1, 7, 13, 19 }
 local WB_USE_UTC = false -- true ถ้าเซิร์ฟเวอร์อิง UTC, false ถ้าใช้เวลาเครื่อง
 local WB_OFFSET_SEC = -3600 -- ลบ 1 ชั่วโมง (-3600 วินาที)
-local WB_DISPLAY_LAG_SEC = 1 -- หน่วง/บวกเพิ่มกี่วินาที (เช่น 1 = ช้ากว่าของจริง 1 วิ, -1 = เร็วขึ้น 1 วิ)
+local WB_DISPLAY_LAG_SEC = 1 -- หน่วง/บวกเพิ่มกี่วินาที (เช่น 1 = ช้ากว่าของจริง 1 วิ)
+local WB_READY_WINDOW_SEC = 10 -- ถือว่าเข้าหน้าต่างเวลาเกิดก่อน/หลังรอบได้กี่วินาที
 
 local function getDateTable(epochSec)
 	return WB_USE_UTC and os.date("!*t", epochSec) or os.date("*t", epochSec)
@@ -442,6 +425,20 @@ local function getNextWorldBossEpoch(nowEpoch)
 	})
 end
 
+local function getWorldBossScheduleRemaining()
+	local nowEpoch = os.time()
+	local nextEpoch = getNextWorldBossEpoch(nowEpoch) + WB_OFFSET_SEC
+	local remaining = math.max(0, (nextEpoch - nowEpoch) + WB_DISPLAY_LAG_SEC)
+	local nextInfo = getDateTable(nextEpoch)
+	local nextClock = string.format("%02d:%02d", nextInfo.hour, nextInfo.min)
+	return remaining, nextClock
+end
+
+local function isWorldBossScheduleReady()
+	local remaining = getWorldBossScheduleRemaining()
+	return remaining <= WB_READY_WINDOW_SEC
+end
+
 local function formatHMS(sec)
 	sec = math.max(0, math.floor(sec))
 	local h = math.floor(sec / 3600)
@@ -451,16 +448,44 @@ local function formatHMS(sec)
 end
 
 local function getWorldBossRealtimeLine()
-	local nowEpoch = os.time()
-	local nextEpoch = getNextWorldBossEpoch(nowEpoch) + WB_OFFSET_SEC
-	local remaining = math.max(0, (nextEpoch - nowEpoch) + WB_DISPLAY_LAG_SEC)
-	local nextInfo = getDateTable(nextEpoch)
-	local nextClock = string.format("%02d:%02d", nextInfo.hour, nextInfo.min)
-
+	local remaining, nextClock = getWorldBossScheduleRemaining()
 	if remaining <= 0 then
 		return string.format("ready (รอบ %s)", nextClock)
 	end
 	return string.format("%s (รอบ %s)", formatHMS(remaining), nextClock)
+end
+
+local function isWorldBossFightReady()
+	if isWorldBossTimerVisible() then
+		return true
+	end
+	local viewOk, viewRes = pollWorldBossView()
+	if viewOk and not isWorldBossDeadOrClosed(viewRes) then
+		return true
+	end
+	local wbFight = getWorldBossFightInstance()
+	if wbFight and isGuiVisibleChain(wbFight) then
+		if wbFight:IsA("GuiButton") then
+			return wbFight.Active
+		end
+		return true
+	end
+	return false
+end
+
+local function verifyWorldBossEntered(timeoutSec)
+	local deadline = os.clock() + (timeoutSec or 3.0)
+	while os.clock() < deadline and not isDestroyed do
+		if isWorldBossTimerVisible() then
+			return true
+		end
+		local vOk, vRes = pollWorldBossView()
+		if vOk and not isWorldBossDeadOrClosed(vRes) then
+			return true
+		end
+		task.wait(0.25)
+	end
+	return false
 end
 
 -- Save / Load Config
@@ -681,10 +706,8 @@ local function runRaidBossOnce(currentSession, expectedConfigVer)
 		return
 	end
 
-	if isWorldBossRunning or isRushRunning or (AutoWorldBossEnabled and isWorldBossFightReady()) then
-		if isInsideRaid then
-			leaveRaid()
-		end
+	-- รอให้ World Boss / Rush ที่กำลังรันอยู่จบก่อน ไม่ไปทับห้อง
+	if isWorldBossRunning or isRushRunning then
 		waitForHighPriorityBosses(function()
 			return AutoRaidBossEnabled and currentSession == raidBossSession
 		end)
@@ -1230,60 +1253,86 @@ local setAutoWorldBossUI = addToggleRow(bossSec, "Auto World Boss", false, funct
 	if AutoWorldBossEnabled then
 		task.spawn(function()
 			while AutoWorldBossEnabled and currentSession == worldBossSession and not isDestroyed do
+				local scheduleReady = isWorldBossScheduleReady()
 				local viewOk, viewRes = pollWorldBossView()
-				local timerReady = isWorldBossTimerVisible()
-				local ready = (viewOk and not isWorldBossDeadOrClosed(viewRes)) or timerReady
+				local bossAlive = (viewOk and not isWorldBossDeadOrClosed(viewRes)) or isWorldBossTimerVisible()
 
-				if ready then
-					isWorldBossRunning = true
+				-- ถ้ากำลังลง Raid อยู่ ให้รอให้รอบ Raid ปัจจุบันจบก่อน กันห้องค้าง
+				if isInsideRaid and (scheduleReady or bossAlive) then
+					task.wait(1.0)
+					continue
+				end
 
-					if isInsideRaid then
-						leaveRaid()
-						task.wait(0.25)
-					end
+				if bossAlive or scheduleReady then
 					if isInsideRush or isRushRunning then
 						leaveRush()
 						task.wait(0.35)
 					end
 
-					if (os.clock() - lastWorldBossClick) >= 1.2 then
+					local entered = bossAlive
+					if not entered and (os.clock() - lastWorldBossClick) >= 1.2 then
+						local args = { "fight" }
 						local okFight, resFight = pcall(function()
-							return WorldBossRemote:InvokeServer("fight")
+							return WorldBossRemote:InvokeServer(unpack(args))
 						end)
+						lastWorldBossClick = os.clock()
 						if okFight then
-							lastWorldBossClick = os.clock()
+							entered = verifyWorldBossEntered(3.0)
 						else
 							warn("[Auto World Boss] fight failed:", resFight)
 						end
 					end
 
-					while AutoWorldBossEnabled and currentSession == worldBossSession and not isDestroyed do
-						task.wait(1.0)
+					if entered then
+						isWorldBossRunning = true
 
-						local vOk, vRes = pollWorldBossView()
-						if isWorldBossDeadOrClosed(vRes) or (vOk and vRes == false) then
-							quitWorldBoss()
-							break
-						end
+						while AutoWorldBossEnabled and currentSession == worldBossSession and not isDestroyed do
+							task.wait(1.0)
 
-						if isRaidResultVisible() then
-							if canWorldBossRetry() then
-								local okAgain, resAgain = pcall(function()
-									return WorldBossRemote:InvokeServer("again")
+							local vOk, vRes = pollWorldBossView()
+							if isWorldBossDeadOrClosed(vRes) or (vOk and vRes == false) then
+								local qArgs = { "quit" }
+								pcall(function()
+									return WorldBossRemote:InvokeServer(unpack(qArgs))
 								end)
-								if not okAgain then
-									warn("[Auto World Boss] again failed:", resAgain)
-									quitWorldBoss()
-									break
-								end
-							else
-								quitWorldBoss()
+								isWorldBossRunning = false
 								break
 							end
-						elseif not isWorldBossTimerVisible() and not vOk then
-							quitWorldBoss()
-							break
+
+							if isRaidResultVisible() then
+								if canWorldBossRetry() then
+									local aArgs = { "again" }
+									local okAgain, resAgain = pcall(function()
+										return WorldBossRemote:InvokeServer(unpack(aArgs))
+									end)
+									if not okAgain then
+										warn("[Auto World Boss] again failed:", resAgain)
+										local qArgs = { "quit" }
+										pcall(function()
+											return WorldBossRemote:InvokeServer(unpack(qArgs))
+										end)
+										isWorldBossRunning = false
+										break
+									end
+								else
+									local qArgs = { "quit" }
+									pcall(function()
+										return WorldBossRemote:InvokeServer(unpack(qArgs))
+									end)
+									isWorldBossRunning = false
+									break
+								end
+							elseif not isWorldBossTimerVisible() and not vOk then
+								local qArgs = { "quit" }
+								pcall(function()
+									return WorldBossRemote:InvokeServer(unpack(qArgs))
+								end)
+								isWorldBossRunning = false
+								break
+							end
 						end
+					else
+						task.wait(1.5)
 					end
 				else
 					if isWorldBossRunning then
@@ -1456,12 +1505,8 @@ local setAutoRaidUI = addToggleRow(bossSec, "Auto Raid Boss", false, function(t)
 				end)
 
 				while waitElapsed < 3 and not wokeByConfig and AutoRaidBossEnabled and currentSession == raidBossSession and not isDestroyed do
-					local higherBossActive = isWorldBossRunning
-						or (AutoWorldBossEnabled and isWorldBossFightReady())
-						or isRushRunning
-						or (AutoRushEnabled and isRushReady())
-					if higherBossActive and isInsideRaid then
-						leaveRaid()
+					-- รอให้ Raid รอบปัจจุบันจบก่อน ไม่เตะออกตอนบอสโลกมา
+					if not isInsideRaid and (isWorldBossRunning or isRushRunning) then
 						break
 					end
 
