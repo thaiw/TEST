@@ -28,6 +28,7 @@ local CARD_DARK = Color3.fromRGB(36, 15, 24)
 local TEXT_MAIN = Color3.fromRGB(248, 244, 246)
 local TEXT_MUTED = Color3.fromRGB(190, 165, 175)
 local TOGGLE_KEY = Enum.KeyCode.RightControl
+local RUSH_POLL_INTERVAL = 120
 
 -- Config / Auto Re-execute
 local CONFIG_FILE = "KimmyCrimsonConfig.json"
@@ -342,6 +343,7 @@ local isRushRunning = false
 local isInsideRush = false
 local rushSession = 0
 local rushCooldownUntil = 0
+local lastRushTileRefresh = 0
 
 local selectedRaidBoss = "raid_gun"
 local selectedRaidTier = 1
@@ -486,6 +488,24 @@ local function verifyWorldBossEntered(timeoutSec)
 		task.wait(0.25)
 	end
 	return false
+end
+
+local function refreshRushTileViaPlayClose()
+	if isDestroyed or isInsideRush or isRushRunning or isWorldBossRunning then
+		return
+	end
+	local openedPlay, playReason = clickPlayTabAndVerify(1.5)
+	if not openedPlay then
+		warn("[Rush Poll] Tab_play check:", playReason)
+		return
+	end
+	task.wait(0.35)
+	local _rushRaw = getRushTileText()
+	local closedPlay, closeReason = closeHubPlayAndVerify(1.5)
+	if not closedPlay then
+		warn("[Rush Poll] Hub_play Close check:", closeReason)
+	end
+	lastRushTileRefresh = os.clock()
 end
 
 -- Save / Load Config
@@ -633,6 +653,7 @@ local function leaveRush()
 	isInsideRush = false
 	isRushRunning = false
 	rushCooldownUntil = os.clock() + 1.5
+	lastRushTileRefresh = os.clock()
 end
 
 local function leaveRaid()
@@ -1381,6 +1402,7 @@ local setAutoRushUI = addToggleRow(bossSec, "Auto Boss Rush", false, function(t)
 	local currentSession = rushSession
 
 	if AutoRushEnabled then
+		lastRushTileRefresh = 0
 		task.spawn(function()
 			while AutoRushEnabled and currentSession == rushSession and not isDestroyed do
 				if isWorldBossRunning or (AutoWorldBossEnabled and isWorldBossFightReady()) then
@@ -1389,6 +1411,12 @@ local setAutoRushUI = addToggleRow(bossSec, "Auto Boss Rush", false, function(t)
 					end
 					task.wait(0.4)
 					continue
+				end
+
+				if not isInsideRush and not isRushRunning then
+					if (os.clock() - lastRushTileRefresh) >= RUSH_POLL_INTERVAL then
+						refreshRushTileViaPlayClose()
+					end
 				end
 
 				if isRushReady() then
@@ -1434,16 +1462,7 @@ local setAutoRushUI = addToggleRow(bossSec, "Auto Boss Rush", false, function(t)
 						end
 
 						if not isWorldBossRunning then
-							local openedPlay, playReason = clickPlayTabAndVerify(1.5)
-							if not openedPlay then
-								warn("[Auto Rush] Tab_play check:", playReason)
-							else
-								task.wait(0.35)
-								local closedPlay, closeReason = closeHubPlayAndVerify(1.5)
-								if not closedPlay then
-									warn("[Auto Rush] Hub_play Close check:", closeReason)
-								end
-							end
+							refreshRushTileViaPlayClose()
 							task.wait(0.4)
 						end
 
